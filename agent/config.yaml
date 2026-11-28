@@ -1,0 +1,24 @@
+model:
+  provider: gemini
+  default: gemini-3.5-flash-lite
+timezone: Europe/Bratislava
+cron:
+  mirror_delivery: true
+morning_plan:
+  schedule: "0 8 * * *"
+mcp_servers:
+  kira:
+    url: "${KIRA_MCP_URL}"
+#    Authorization: "Bearer ***"
+platform_toolsets:
+  telegram:
+    - hermes-telegram
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+platforms:
+  telegram:
+    enabled: true
+    token: "${TELEGRAM_BOT_TOKEN}"
+#compression:
+#  enabled: true

@@ -1,0 +1,82 @@
+# Base stack. Run with one of:
+#   docker compose -f compose.yaml -f compose.dev.yaml up --build
+#   docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+#
+# ./agent is copied into the hermes-data volume on every start, so the repo
+# config.yaml, SOUL.md, and agent/.env apply to Hermes. Hermes' runtime state
+# (sessions, memories) stays in the volume and never writes back into ./agent.
+name: kira
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kira
+      POSTGRES_USER: kira
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kira -d kira"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  agent-init:
+    build:
+      context: .
+      dockerfile: agent/Dockerfile.init
+    container_name: kira-agent-init
+    restart: "no"
+    entrypoint: ["/bin/sh"]
+    environment:
+      - HERMES_UID=${HERMES_UID:-10000}
+      - HERMES_GID=${HERMES_GID:-10000}
+      - HERMES_HOME=/opt/data
+      - PYTHONPATH=/opt/hermes
+      - TG_USER_ID=${TG_USER_ID:?Set TG_USER_ID in the root .env}
+    volumes:
+      - ./agent:/src:ro
+      - ./script:/scripts:ro
+      - hermes-data:/opt/data
+    command:
+      - -c
+      - cp -R /src/. /opt/data/ && cp /scripts/morning-schedule.py /opt/data/morning-schedule.py && python /opt/data/morning-schedule.py && chown -R "$$HERMES_UID:$$HERMES_GID" /opt/data
+
+  agent:
+    image: nousresearch/hermes-agent:latest
+    container_name: kira-hermes
+    restart: unless-stopped
+    command: ["gateway", "run"]
+    depends_on:
+      agent-init:
+        condition: service_completed_successfully
+      backend:
+        condition: service_started
+    environment:
+      - HERMES_UID=${HERMES_UID:-10000}
+      - HERMES_GID=${HERMES_GID:-10000}
+      - KIRA_MCP_URL=http://backend:${HTTP_SERVER_PORT:-8080}/mcp
+    volumes:
+      - hermes-data:/opt/data
+
+  backend:
+    build:
+      context: .
+    container_name: backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: "host=postgres user=kira dbname=kira port=5432 sslmode=disable"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Kira reads HTTP_SERVER_PORT from .env via env_file.
+    ports:
+      - "${HTTP_SERVER_PORT:-8080}:${HTTP_SERVER_PORT:-8080}"
+
+volumes:
+  hermes-data:
+  postgres-data:

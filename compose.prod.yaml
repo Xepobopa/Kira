@@ -1,0 +1,9 @@
+# Prod override: Kira runs the compiled static binary on distroless, non-root.
+# Hermes uses the locally installed nousresearch/hermes-agent:latest.
+services:
+  agent:
+    image: nousresearch/hermes-agent:latest
+
+  backend:
+    build:
+      target: prod

@@ -1,0 +1,17 @@
+FROM python:3.14-slim
+
+# Keep this source version compatible with the deployed Hermes gateway.
+ARG HERMES_VERSION=v0.23.3
+ADD https://github.com/NousResearch/hermes-agent/archive/refs/tags/${HERMES_VERSION}.tar.gz /tmp/hermes.tar.gz
+RUN mkdir /opt/hermes \
+    && tar -xzf /tmp/hermes.tar.gz --strip-components=1 -C /opt/hermes \
+    && rm /tmp/hermes.tar.gz \
+    && pip install --no-cache-dir \
+        croniter==6.2.4 \
+        python-dotenv==1.2.4 \
+        ruamel.yaml==0.18.16 \
+        tzdata==2025.3
+
+ENV HERMES_HOME=/opt/data PYTHONPATH=/opt/hermes
+WORKDIR /opt/hermes
+ENTRYPOINT ["/bin/sh"]
