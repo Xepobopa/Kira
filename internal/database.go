@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
@@ -45,6 +46,24 @@ func OpenDatabase(ctx context.Context, databaseURL string) (*Database, error) {
 				if err := tx.Migrator().CreateConstraint(&Task{}, relation); err != nil {
 					return err
 				}
+			}
+		}
+		if err := tx.Exec(`UPDATE tasks SET done_at = NOW() WHERE status = ? AND done_at IS NULL`, TaskStatusDone).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`UPDATE tasks SET done_at = NULL WHERE status <> ? AND done_at IS NOT NULL`, TaskStatusDone).Error; err != nil {
+			return err
+		}
+		var hasDoneAtCheck bool
+		if err := tx.Raw(`SELECT EXISTS (
+			SELECT 1 FROM pg_constraint
+			WHERE conname = 'task_done_at' AND conrelid = 'tasks'::regclass
+		)`).Scan(&hasDoneAtCheck).Error; err != nil {
+			return err
+		}
+		if !hasDoneAtCheck {
+			if err := tx.Exec(`ALTER TABLE tasks ADD CONSTRAINT task_done_at CHECK ((status = 'done') = (done_at IS NOT NULL))`).Error; err != nil {
+				return err
 			}
 		}
 		for _, constraint := range []struct {
@@ -125,11 +144,31 @@ func (d *Database) DeleteUser(ctx context.Context, id uuid.UUID) error {
 }
 
 func (d *Database) CreateTask(ctx context.Context, userID uuid.UUID, in TaskInput) (*Task, error) {
+	var doneAt *time.Time
+	if in.Status == TaskStatusDone {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		doneAt = &now
+	}
 	task := Task{
 		UserUUID: userID, Title: in.Title, Description: in.Description,
-		Deadline: in.Deadline, ParentUUID: in.ParentUUID, Importance: in.Importance, Status: in.Status,
+		Deadline: in.Deadline, ParentUUID: in.ParentUUID, Importance: in.Importance,
+		Status: in.Status, DoneAt: doneAt,
 	}
-	err := d.db.WithContext(ctx).Create(&task).Error
+	if in.ParentUUID == nil {
+		err := d.db.WithContext(ctx).Create(&task).Error
+		return &task, err
+	}
+	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockUserRow(tx, userID); err != nil {
+			return err
+		}
+		if in.Status != TaskStatusDone {
+			if err := ensureAncestorsNotDone(tx, userID, *in.ParentUUID); err != nil {
+				return err
+			}
+		}
+		return tx.Create(&task).Error
+	})
 	return &task, err
 }
 
@@ -153,9 +192,8 @@ func (d *Database) UpdateTask(ctx context.Context, userID, id uuid.UUID, in Task
 	}
 	var task Task
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Serialize reparenting per user so concurrent updates cannot create a cycle.
-		var user User
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, "uuid = ?", userID).Error; err != nil {
+		// Serialize reparenting and status checks per user so concurrent updates stay consistent.
+		if err := lockUserRow(tx, userID); err != nil {
 			return err
 		}
 		if err := tx.First(&task, "user_uuid = ? AND uuid = ?", userID, id).Error; err != nil {
@@ -179,21 +217,40 @@ func (d *Database) UpdateTask(ctx context.Context, userID, id uuid.UUID, in Task
 		}
 		if in.Status != nil {
 			changes["status"] = *in.Status
+			if *in.Status == TaskStatusDone {
+				if task.Status != TaskStatusDone {
+					changes["done_at"] = time.Now().UTC().Truncate(time.Microsecond)
+				}
+			} else {
+				changes["done_at"] = nil
+			}
 		}
 		if len(changes) == 0 {
 			return errors.New("provide at least one field to update")
 		}
 		if in.ParentUUID != nil {
-			var count int64
-			if err := tx.Raw(`WITH RECURSIVE ancestors AS (
-				SELECT uuid, parent_uuid FROM tasks WHERE user_uuid = ? AND uuid = ?
-				UNION
-				SELECT t.uuid, t.parent_uuid FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid WHERE t.user_uuid = ?
-			) SELECT count(*) FROM ancestors WHERE uuid = ?`, userID, *in.ParentUUID, userID, id).Scan(&count).Error; err != nil {
+			if err := ensureNoParentCycle(tx, userID, id, *in.ParentUUID); err != nil {
 				return err
 			}
-			if count != 0 {
-				return errors.New("task parent would create a cycle")
+		}
+		if in.Status != nil && *in.Status == TaskStatusDone {
+			if err := ensureNoUnfinishedDescendants(tx, userID, id); err != nil {
+				return err
+			}
+		}
+		nextStatus := task.Status
+		if in.Status != nil {
+			nextStatus = *in.Status
+		}
+		nextParentUUID := task.ParentUUID
+		if in.ClearParent {
+			nextParentUUID = nil
+		} else if in.ParentUUID != nil {
+			nextParentUUID = in.ParentUUID
+		}
+		if nextStatus != TaskStatusDone && nextParentUUID != nil {
+			if err := ensureAncestorsNotDone(tx, userID, *nextParentUUID); err != nil {
+				return err
 			}
 		}
 		if err := tx.Model(&Task{}).Where("user_uuid = ? AND uuid = ?", userID, id).Updates(changes).Error; err != nil {
@@ -204,6 +261,84 @@ func (d *Database) UpdateTask(ctx context.Context, userID, id uuid.UUID, in Task
 		return tx.First(&task, "user_uuid = ? AND uuid = ?", userID, id).Error
 	})
 	return &task, err
+}
+
+// DeleteExpiredDoneTasks removes done tasks completed on or before cutoff,
+// deleting leaf tasks iteratively so completed hierarchies satisfy RESTRICT FKs.
+func (d *Database) DeleteExpiredDoneTasks(ctx context.Context, cutoff time.Time) (int64, error) {
+	var totalDeleted int64
+	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for {
+			res := tx.Exec(`
+				DELETE FROM tasks t
+				WHERE t.status = ?
+				  AND t.done_at IS NOT NULL
+				  AND t.done_at <= ?
+				  AND NOT EXISTS (
+					SELECT 1 FROM tasks child
+					WHERE child.user_uuid = t.user_uuid
+					  AND child.parent_uuid = t.uuid
+				  )`, TaskStatusDone, cutoff)
+			if res.Error != nil {
+				return res.Error
+			}
+			totalDeleted += res.RowsAffected
+			if res.RowsAffected == 0 {
+				return nil
+			}
+		}
+	})
+	return totalDeleted, err
+}
+
+func lockUserRow(tx *gorm.DB, userID uuid.UUID) error {
+	var user User
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, "uuid = ?", userID).Error
+}
+
+func ensureNoParentCycle(tx *gorm.DB, userID, taskID, parentID uuid.UUID) error {
+	var count int64
+	if err := tx.Raw(`WITH RECURSIVE ancestors AS (
+		SELECT uuid, parent_uuid FROM tasks WHERE user_uuid = ? AND uuid = ?
+		UNION
+		SELECT t.uuid, t.parent_uuid FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid WHERE t.user_uuid = ?
+	) SELECT count(*) FROM ancestors WHERE uuid = ?`, userID, parentID, userID, taskID).Scan(&count).Error; err != nil {
+		return err
+	}
+	if count != 0 {
+		return errors.New("task parent would create a cycle")
+	}
+	return nil
+}
+
+func ensureNoUnfinishedDescendants(tx *gorm.DB, userID, taskID uuid.UUID) error {
+	var unfinished int64
+	if err := tx.Raw(`WITH RECURSIVE descendants AS (
+		SELECT uuid, status FROM tasks WHERE user_uuid = ? AND parent_uuid = ?
+		UNION
+		SELECT t.uuid, t.status FROM tasks t JOIN descendants d ON t.parent_uuid = d.uuid WHERE t.user_uuid = ?
+	) SELECT count(*) FROM descendants WHERE status <> ?`, userID, taskID, userID, TaskStatusDone).Scan(&unfinished).Error; err != nil {
+		return err
+	}
+	if unfinished > 0 {
+		return errors.New("cannot mark task done: this task has unfinished child tasks")
+	}
+	return nil
+}
+
+func ensureAncestorsNotDone(tx *gorm.DB, userID, parentID uuid.UUID) error {
+	var doneAncestors int64
+	if err := tx.Raw(`WITH RECURSIVE ancestors AS (
+		SELECT uuid, parent_uuid, status FROM tasks WHERE user_uuid = ? AND uuid = ?
+		UNION
+		SELECT t.uuid, t.parent_uuid, t.status FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid WHERE t.user_uuid = ?
+	) SELECT count(*) FROM ancestors WHERE status = ?`, userID, parentID, userID, TaskStatusDone).Scan(&doneAncestors).Error; err != nil {
+		return err
+	}
+	if doneAncestors > 0 {
+		return errors.New("parent task is done; reopen the parent before adding or keeping unfinished child tasks")
+	}
+	return nil
 }
 
 func (d *Database) DeleteTask(ctx context.Context, userID, id uuid.UUID) error {

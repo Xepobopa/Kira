@@ -20,9 +20,9 @@ func NewNotesService(db *Database, users *UsersService) *NotesService {
 	return &NotesService{db: db, users: users}
 }
 
-// Get returns one user-owned note and its outgoing edges without expanding other notes.
+// Get returns one owner-scoped note and its outgoing edges without expanding other notes.
 func (s *NotesService) Get(ctx context.Context, in GetNoteInput) (NoteOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return NoteOutput{}, err
 	}
@@ -37,9 +37,9 @@ func (s *NotesService) Get(ctx context.Context, in GetNoteInput) (NoteOutput, er
 	return noteOutput(note), nil
 }
 
-// List returns all notes owned by a Telegram user, each with outgoing edges.
-func (s *NotesService) List(ctx context.Context, tgID int64) (ListNotesOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, tgID)
+// List returns all notes owned by the configured owner, each with outgoing edges.
+func (s *NotesService) List(ctx context.Context) (ListNotesOutput, error) {
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return ListNotesOutput{}, err
 	}
@@ -56,7 +56,7 @@ func (s *NotesService) List(ctx context.Context, tgID int64) (ListNotesOutput, e
 
 // Create saves original content, optional free-text classification, and outgoing edges.
 func (s *NotesService) Create(ctx context.Context, in CreateNoteInput) (NoteOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return NoteOutput{}, err
 	}
@@ -79,7 +79,7 @@ func (s *NotesService) Create(ctx context.Context, in CreateNoteInput) (NoteOutp
 
 // Update preserves omitted fields; a supplied links list replaces all outgoing edges.
 func (s *NotesService) Update(ctx context.Context, in UpdateNoteInput) (NoteOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return NoteOutput{}, err
 	}
@@ -106,7 +106,7 @@ func (s *NotesService) Update(ctx context.Context, in UpdateNoteInput) (NoteOutp
 
 // Delete removes one note and its incident edges, never connected notes.
 func (s *NotesService) Delete(ctx context.Context, in GetNoteInput) (DeleteNoteOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return DeleteNoteOutput{}, err
 	}

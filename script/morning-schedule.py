@@ -44,7 +44,7 @@ def provision() -> None:
     if thread_id and (not thread_id.isdecimal() or int(thread_id) <= 0):
         raise ValueError("MORNING_PLAN_THREAD_ID must be a positive Telegram topic ID")
     deliver = f"telegram:{chat_id}" + (f":{thread_id}" if thread_id else "")
-    prompt = f"""Ты — Кира. Подготовь утренний план дня для пользователя Telegram с tg_user_id={user_id}.
+    prompt = f"""Ты — Кира. Подготовь утренний план дня.
 Отвечай только по-русски. Используй текущую дату запуска и часовой пояс {timezone}.
 Обязательно получи актуальные задачи пользователя через MCP Kira: инструмент list_tasks
 (его полное имя может иметь префикс). Не полагайся на историю чата или память.

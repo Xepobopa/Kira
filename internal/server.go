@@ -2,9 +2,17 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"sync"
 	"time"
+)
+
+const (
+	doneTaskRetention       = 24 * time.Hour
+	doneTaskCleanupInterval = time.Hour
 )
 
 // Run opens the database, migrates its schema, and serves HTTP until cancellation.
@@ -24,10 +32,43 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("initialize owner user: %w", err)
 	}
 
-	users := NewUsersService(db)
+	cleanupDoneTasks(ctx, db, doneTaskRetention)
+	cleanupCtx, stopCleanup := context.WithCancel(ctx)
+	var cleanupWG sync.WaitGroup
+	cleanupWG.Add(1)
+	go func() {
+		defer cleanupWG.Done()
+		runDoneTaskCleanup(cleanupCtx, db, doneTaskCleanupInterval, doneTaskRetention)
+	}()
+
+	users := NewUsersService(db, cfg.TelegramUserID)
 	tasks := NewTasksService(db, users)
 	notes := NewNotesService(db, users)
-	return serve(ctx, newServer(":"+cfg.Port, users, tasks, notes))
+	err = serve(ctx, newServer(":"+cfg.Port, users, tasks, notes))
+	stopCleanup()
+	cleanupWG.Wait()
+	return err
+}
+
+func runDoneTaskCleanup(ctx context.Context, db *Database, interval, retention time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanupDoneTasks(ctx, db, retention)
+		}
+	}
+}
+
+func cleanupDoneTasks(ctx context.Context, db *Database, retention time.Duration) {
+	cleanupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, err := db.DeleteExpiredDoneTasks(cleanupCtx, time.Now().UTC().Add(-retention)); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("clean up expired done tasks: %v", err)
+	}
 }
 
 func newServer(addr string, users *UsersService, tasks *TasksService, notes *NotesService) *http.Server {

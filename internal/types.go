@@ -45,6 +45,7 @@ type Task struct {
 	ParentUUID  *uuid.UUID `json:"parent_uuid" gorm:"type:uuid;index;check:task_not_own_parent,parent_uuid IS NULL OR parent_uuid <> uuid"`
 	Importance  Importance `json:"importance" gorm:"not null;default:normal;check:task_importance,importance IN ('high','normal','low')"`
 	Status      TaskStatus `json:"status" gorm:"not null;default:todo;check:task_status,status IN ('todo','in_progress','done')"`
+	DoneAt      *time.Time `json:"done_at" gorm:"type:timestamptz;index"`
 
 	User   *User `json:"-" gorm:"foreignKey:UserUUID;references:UUID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
 	Parent *Task `json:"-" gorm:"foreignKey:UserUUID,ParentUUID;references:UserUUID,UUID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
@@ -127,9 +128,7 @@ type NotePatch struct {
 	Links            []NoteLinkInput
 }
 
-type GetUserInput struct {
-	TGUserID int64 `json:"tg_user_id" jsonschema:"Telegram user ID of the stored user"`
-}
+type GetUserInput struct{}
 
 type GetUserOutput struct {
 	UUID     string `json:"uuid"`
@@ -137,16 +136,12 @@ type GetUserOutput struct {
 }
 
 type GetTaskInput struct {
-	TGUserID int64  `json:"tg_user_id"`
 	TaskUUID string `json:"task_uuid" jsonschema:"UUID of the task belonging to this user"`
 }
 
-type ListTasksInput struct {
-	TGUserID int64 `json:"tg_user_id"`
-}
+type ListTasksInput struct{}
 
 type CreateTaskInput struct {
-	TGUserID    int64   `json:"tg_user_id"`
 	Title       string  `json:"title"`
 	Description string  `json:"description,omitempty"`
 	Deadline    *string `json:"deadline,omitempty" jsonschema:"RFC3339 timestamp with explicit timezone offset; omit for no deadline"`
@@ -156,7 +151,6 @@ type CreateTaskInput struct {
 }
 
 type UpdateTaskInput struct {
-	TGUserID      int64   `json:"tg_user_id"`
 	TaskUUID      string  `json:"task_uuid"`
 	Title         *string `json:"title,omitempty"`
 	Description   *string `json:"description,omitempty" jsonschema:"Omit to preserve; empty string clears the description"`
@@ -178,6 +172,7 @@ type TaskOutput struct {
 	ParentUUID  *string      `json:"parent_uuid"`
 	Importance  string       `json:"importance"`
 	Status      string       `json:"status"`
+	DoneAt      *string      `json:"done_at"`
 	Children    []TaskOutput `json:"children"`
 }
 
@@ -191,13 +186,10 @@ type DeleteTaskOutput struct {
 }
 
 type GetNoteInput struct {
-	TGUserID int64  `json:"tg_user_id"`
 	NoteUUID string `json:"note_uuid" jsonschema:"UUID of a note owned by this user"`
 }
 
-type ListNotesInput struct {
-	TGUserID int64 `json:"tg_user_id"`
-}
+type ListNotesInput struct{}
 
 type NoteLinkArgument struct {
 	TargetNoteUUID string       `json:"target_note_uuid"`
@@ -205,7 +197,6 @@ type NoteLinkArgument struct {
 }
 
 type CreateNoteInput struct {
-	TGUserID         int64              `json:"tg_user_id"`
 	FullContent      string             `json:"full_content" jsonschema:"Original text or URL; must not be blank"`
 	ShortDescription string             `json:"short_description,omitempty"`
 	Topic            string             `json:"topic,omitempty"`
@@ -215,7 +206,6 @@ type CreateNoteInput struct {
 }
 
 type UpdateNoteInput struct {
-	TGUserID         int64              `json:"tg_user_id"`
 	NoteUUID         string             `json:"note_uuid"`
 	FullContent      *string            `json:"full_content,omitempty" jsonschema:"Omit to preserve; must not be blank when supplied"`
 	ShortDescription *string            `json:"short_description,omitempty" jsonschema:"Omit to preserve; empty string clears"`

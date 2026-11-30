@@ -22,9 +22,9 @@ func NewTasksService(db *Database, users *UsersService) *TasksService {
 	return &TasksService{db: db, users: users}
 }
 
-// Get returns a task owned by the specified Telegram user, including all descendants.
+// Get returns a task owned by the configured owner, including all descendants.
 func (s *TasksService) Get(ctx context.Context, in GetTaskInput) (TaskOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return TaskOutput{}, err
 	}
@@ -39,10 +39,10 @@ func (s *TasksService) Get(ctx context.Context, in GetTaskInput) (TaskOutput, er
 	return s.taskOutput(ctx, task)
 }
 
-// List returns the user's root tasks with recursively nested children.
+// List returns the configured owner's root tasks with recursively nested children.
 // Child tasks are not duplicated at the top level.
-func (s *TasksService) List(ctx context.Context, tgID int64) (ListTasksOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, tgID)
+func (s *TasksService) List(ctx context.Context) (ListTasksOutput, error) {
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return ListTasksOutput{}, err
 	}
@@ -58,10 +58,9 @@ func (s *TasksService) List(ctx context.Context, tgID int64) (ListTasksOutput, e
 	return out, nil
 }
 
-// Create validates and saves a root task or subtask for an existing user.
-// Omitted importance and status default to normal and todo; optional deadlines and parents remain unset.
+// Create validates and saves a root task or subtask for the configured owner.
 func (s *TasksService) Create(ctx context.Context, in CreateTaskInput) (TaskOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return TaskOutput{}, err
 	}
@@ -100,7 +99,7 @@ func (s *TasksService) Create(ctx context.Context, in CreateTaskInput) (TaskOutp
 // Clear flags remove nullable values; changing the parent moves the entire subtree.
 // The database rejects conflicting set/clear operations and parent cycles atomically.
 func (s *TasksService) Update(ctx context.Context, in UpdateTaskInput) (TaskOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return TaskOutput{}, err
 	}
@@ -138,10 +137,10 @@ func (s *TasksService) Update(ctx context.Context, in UpdateTaskInput) (TaskOutp
 	return s.taskOutput(ctx, task)
 }
 
-// Delete permanently removes one user-owned task.
+// Delete permanently removes one task owned by the configured owner.
 // Tasks with children must have those children moved or deleted first; deletion never cascades.
 func (s *TasksService) Delete(ctx context.Context, in GetTaskInput) (DeleteTaskOutput, error) {
-	user, err := s.users.GetByTelegramID(ctx, in.TGUserID)
+	user, err := s.users.GetOwner(ctx)
 	if err != nil {
 		return DeleteTaskOutput{}, err
 	}
@@ -250,6 +249,10 @@ func taskOutput(task *Task, children map[uuid.UUID][]*Task) TaskOutput {
 	if task.Deadline != nil {
 		value := task.Deadline.Format(time.RFC3339Nano)
 		out.Deadline = &value
+	}
+	if task.DoneAt != nil {
+		value := task.DoneAt.UTC().Format(time.RFC3339Nano)
+		out.DoneAt = &value
 	}
 	if task.ParentUUID != nil {
 		value := task.ParentUUID.String()
