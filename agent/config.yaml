@@ -16,9 +16,18 @@ platform_toolsets:
 memory:
   memory_enabled: true
   user_profile_enabled: true
+display:
+  runtime_footer:
+    enabled: true
+    fields: ["context_pct"] # Display the context usage in pct at the end of every message
 platforms:
   telegram:
     enabled: true
     token: "${TELEGRAM_BOT_TOKEN}"
+quick_commands:
+  balance:
+    type: exec
+    command: python3 /opt/data/key_balance.py
+
 #compression:
 #  enabled: true

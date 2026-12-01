@@ -38,11 +38,17 @@ services:
       - TG_USER_ID=${TG_USER_ID:?Set TG_USER_ID in the root .env}
     volumes:
       - ./agent:/src:ro
-      - ./script:/scripts:ro
       - hermes-data:/opt/data
+      - ./scripts/morning-schedule.py:/opt/data/morning-schedule.py:ro
+      - ./scripts/key_balance.py:/opt/data/key_balance.py:ro
     command:
       - -c
-      - cp -R /src/. /opt/data/ && cp /scripts/morning-schedule.py /opt/data/morning-schedule.py && python /opt/data/morning-schedule.py && chown -R "$$HERMES_UID:$$HERMES_GID" /opt/data
+      - >-
+        cp -R /src/. /opt/data/ &&
+        python /opt/data/morning-schedule.py &&
+        find /opt/data
+        \( -path /opt/data/morning-schedule.py -o -path /opt/data/key_balance.py \) -prune
+        -o -exec chown "$$HERMES_UID:$$HERMES_GID" {} +
 
   agent:
     image: nousresearch/hermes-agent:latest
@@ -59,7 +65,10 @@ services:
       - HERMES_GID=${HERMES_GID:-10000}
       - KIRA_MCP_URL=http://backend:${HTTP_SERVER_PORT:-8080}/mcp
     volumes:
+      - ./agent:/src:ro
       - hermes-data:/opt/data
+      - ./scripts/morning-schedule.py:/opt/data/morning-schedule.py:ro
+      - ./scripts/key_balance.py:/opt/data/key_balance.py:ro
 
   backend:
     build:
