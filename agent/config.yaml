@@ -1,6 +1,6 @@
 model:
-  provider: gemini
-  default: gemini-3.5-flash-lite
+  provider: openrouter # gemini
+  default: z-ai/glm-5.3-flash # gemini-3.5-flash-lite
 timezone: Europe/Bratislava
 cron:
   mirror_delivery: true
