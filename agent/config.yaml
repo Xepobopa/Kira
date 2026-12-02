@@ -5,7 +5,7 @@ timezone: Europe/Bratislava
 cron:
   mirror_delivery: true
 morning_plan:
-  schedule: "0 8 * * *"
+  schedule: "0 9 * * *"
 mcp_servers:
   kira:
     url: "${KIRA_MCP_URL}"

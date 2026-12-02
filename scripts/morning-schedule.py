@@ -27,7 +27,7 @@ def provision() -> None:
     from hermes_cli.config import load_config
 
     config = load_config()
-    schedule = config.get("morning_plan", {}).get("schedule", "0 8 * * *")
+    schedule = config.get("morning_plan", {}).get("schedule", "0 9 * * *")
     timezone = config["timezone"]
     chat_id = (
         os.environ.get("MORNING_PLAN_CHAT_ID")
@@ -66,7 +66,7 @@ def provision() -> None:
         "deliver": deliver,
         "timezone": timezone,
         "attach_to_session": True,
-        "enabled_toolsets": ["mcp-kira"],
+        # "enabled_toolsets": ["mcp-kira"],
         "no_agent": False,
     }
     matches = [job for job in list_jobs(include_disabled=True) if job["name"] == JOB_NAME]
