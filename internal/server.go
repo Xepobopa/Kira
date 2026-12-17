@@ -25,13 +25,6 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer db.Close()
 
-	ownerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	_, err = db.EnsureUser(ownerCtx, cfg.TelegramUserID)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("initialize owner user: %w", err)
-	}
-
 	cleanupDoneTasks(ctx, db, doneTaskRetention)
 	cleanupCtx, stopCleanup := context.WithCancel(ctx)
 	var cleanupWG sync.WaitGroup
@@ -41,10 +34,9 @@ func Run(ctx context.Context, cfg Config) error {
 		runDoneTaskCleanup(cleanupCtx, db, doneTaskCleanupInterval, doneTaskRetention)
 	}()
 
-	users := NewUsersService(db, cfg.TelegramUserID)
-	tasks := NewTasksService(db, users)
-	notes := NewNotesService(db, users)
-	err = serve(ctx, newServer(":"+cfg.Port, users, tasks, notes))
+	tasks := NewTasksService(db)
+	notes := NewNotesService(db)
+	err = serve(ctx, newServer(":"+cfg.Port, tasks, notes))
 	stopCleanup()
 	cleanupWG.Wait()
 	return err
@@ -71,9 +63,9 @@ func cleanupDoneTasks(ctx context.Context, db *Database, retention time.Duration
 	}
 }
 
-func newServer(addr string, users *UsersService, tasks *TasksService, notes *NotesService) *http.Server {
+func newServer(addr string, tasks *TasksService, notes *NotesService) *http.Server {
 	mux := http.NewServeMux()
-	registerRoutes(mux, users, tasks, notes)
+	registerRoutes(mux, tasks, notes)
 
 	return &http.Server{
 		Addr:              addr,

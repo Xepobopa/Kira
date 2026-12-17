@@ -11,42 +11,33 @@ import (
 	"gorm.io/gorm"
 )
 
-// TasksService coordinates user-scoped task operations and assembles task hierarchies.
+// TasksService coordinates task operations and assembles task hierarchies.
 type TasksService struct {
-	db    *Database
-	users *UsersService
+	db *Database
 }
 
-// NewTasksService creates a task service using the shared database and user lookup service.
-func NewTasksService(db *Database, users *UsersService) *TasksService {
-	return &TasksService{db: db, users: users}
+// NewTasksService creates a task service using the shared database.
+func NewTasksService(db *Database) *TasksService {
+	return &TasksService{db: db}
 }
 
-// Get returns a task owned by the configured owner, including all descendants.
+// Get returns a task, including all descendants.
 func (s *TasksService) Get(ctx context.Context, in GetTaskInput) (TaskOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return TaskOutput{}, err
-	}
 	id, err := parseTaskUUID(in.TaskUUID)
 	if err != nil {
 		return TaskOutput{}, err
 	}
-	task, err := s.db.GetTask(ctx, user.UUID, id)
+	task, err := s.db.GetTask(ctx, id)
 	if err != nil {
 		return TaskOutput{}, err
 	}
 	return s.taskOutput(ctx, task)
 }
 
-// List returns the configured owner's root tasks with recursively nested children.
+// List returns root tasks with recursively nested children.
 // Child tasks are not duplicated at the top level.
 func (s *TasksService) List(ctx context.Context) (ListTasksOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return ListTasksOutput{}, err
-	}
-	tasks, err := s.db.ListTasks(ctx, user.UUID)
+	tasks, err := s.db.ListTasks(ctx)
 	if err != nil {
 		return ListTasksOutput{}, err
 	}
@@ -58,12 +49,8 @@ func (s *TasksService) List(ctx context.Context) (ListTasksOutput, error) {
 	return out, nil
 }
 
-// Create validates and saves a root task or subtask for the configured owner.
+// Create validates and saves a root task or subtask.
 func (s *TasksService) Create(ctx context.Context, in CreateTaskInput) (TaskOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return TaskOutput{}, err
-	}
 	if strings.TrimSpace(in.Title) == "" {
 		return TaskOutput{}, errors.New("title must not be blank")
 	}
@@ -85,7 +72,7 @@ func (s *TasksService) Create(ctx context.Context, in CreateTaskInput) (TaskOutp
 	if err := validateTaskStatus(status); err != nil {
 		return TaskOutput{}, err
 	}
-	task, err := s.db.CreateTask(ctx, user.UUID, TaskInput{
+	task, err := s.db.CreateTask(ctx, TaskInput{
 		Title: in.Title, Description: in.Description, Deadline: deadline, ParentUUID: parent, Importance: importance,
 		Status: status,
 	})
@@ -99,10 +86,6 @@ func (s *TasksService) Create(ctx context.Context, in CreateTaskInput) (TaskOutp
 // Clear flags remove nullable values; changing the parent moves the entire subtree.
 // The database rejects conflicting set/clear operations and parent cycles atomically.
 func (s *TasksService) Update(ctx context.Context, in UpdateTaskInput) (TaskOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return TaskOutput{}, err
-	}
 	id, err := parseTaskUUID(in.TaskUUID)
 	if err != nil {
 		return TaskOutput{}, err
@@ -130,25 +113,21 @@ func (s *TasksService) Update(ctx context.Context, in UpdateTaskInput) (TaskOutp
 		}
 		patch.Status = &status
 	}
-	task, err := s.db.UpdateTask(ctx, user.UUID, id, patch)
+	task, err := s.db.UpdateTask(ctx, id, patch)
 	if err != nil {
 		return TaskOutput{}, parentError(err)
 	}
 	return s.taskOutput(ctx, task)
 }
 
-// Delete permanently removes one task owned by the configured owner.
+// Delete permanently removes one task.
 // Tasks with children must have those children moved or deleted first; deletion never cascades.
 func (s *TasksService) Delete(ctx context.Context, in GetTaskInput) (DeleteTaskOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return DeleteTaskOutput{}, err
-	}
 	id, err := parseTaskUUID(in.TaskUUID)
 	if err != nil {
 		return DeleteTaskOutput{}, err
 	}
-	if err := s.db.DeleteTask(ctx, user.UUID, id); err != nil {
+	if err := s.db.DeleteTask(ctx, id); err != nil {
 		if errors.Is(err, gorm.ErrForeignKeyViolated) {
 			err = errors.New("task has children; move or explicitly delete them first")
 		}
@@ -204,18 +183,18 @@ func validateTaskStatus(value TaskStatus) error {
 	return nil
 }
 
-// parentError translates foreign-key failures into a parent ownership/existence error.
+// parentError translates foreign-key failures into a parent existence error.
 // Other database errors pass through unchanged.
 func parentError(err error) error {
 	if errors.Is(err, gorm.ErrForeignKeyViolated) {
-		return errors.New("parent_uuid must reference an existing task owned by this user")
+		return errors.New("parent_uuid must reference an existing task")
 	}
 	return err
 }
 
-// taskOutput loads the user's tasks and builds the selected task's complete subtree.
+// taskOutput loads tasks and builds the selected task's complete subtree.
 func (s *TasksService) taskOutput(ctx context.Context, task *Task) (TaskOutput, error) {
-	tasks, err := s.db.ListTasks(ctx, task.UserUUID)
+	tasks, err := s.db.ListTasks(ctx)
 	if err != nil {
 		return TaskOutput{}, err
 	}
@@ -241,7 +220,7 @@ func indexChildren(tasks []Task) map[uuid.UUID][]*Task {
 // Leaf tasks have an empty children array; absent deadlines and parents remain nil.
 func taskOutput(task *Task, children map[uuid.UUID][]*Task) TaskOutput {
 	out := TaskOutput{
-		UUID: task.UUID.String(), UserUUID: task.UserUUID.String(), Title: task.Title,
+		UUID: task.UUID.String(), Title: task.Title,
 		Description: task.Description, CreatedAt: task.CreatedAt.Format(time.RFC3339Nano),
 		Importance: string(task.Importance), Children: make([]TaskOutput, 0, len(children[task.UUID])),
 		Status: string(task.Status),

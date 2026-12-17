@@ -9,41 +9,32 @@ import (
 	"gorm.io/gorm"
 )
 
-// NotesService validates and coordinates note operations for existing Telegram users.
+// NotesService validates and coordinates note operations.
 type NotesService struct {
-	db    *Database
-	users *UsersService
+	db *Database
 }
 
-// NewNotesService uses the shared database and Telegram user lookup service.
-func NewNotesService(db *Database, users *UsersService) *NotesService {
-	return &NotesService{db: db, users: users}
+// NewNotesService uses the shared database.
+func NewNotesService(db *Database) *NotesService {
+	return &NotesService{db: db}
 }
 
-// Get returns one owner-scoped note and its outgoing edges without expanding other notes.
+// Get returns one note and its outgoing edges without expanding other notes.
 func (s *NotesService) Get(ctx context.Context, in GetNoteInput) (NoteOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return NoteOutput{}, err
-	}
 	id, err := parseNoteUUID(in.NoteUUID)
 	if err != nil {
 		return NoteOutput{}, err
 	}
-	note, err := s.db.GetNote(ctx, user.UUID, id)
+	note, err := s.db.GetNote(ctx, id)
 	if err != nil {
 		return NoteOutput{}, err
 	}
 	return noteOutput(note), nil
 }
 
-// List returns all notes owned by the configured owner, each with outgoing edges.
+// List returns all notes, each with outgoing edges.
 func (s *NotesService) List(ctx context.Context) (ListNotesOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return ListNotesOutput{}, err
-	}
-	notes, err := s.db.ListNotes(ctx, user.UUID)
+	notes, err := s.db.ListNotes(ctx)
 	if err != nil {
 		return ListNotesOutput{}, err
 	}
@@ -56,10 +47,6 @@ func (s *NotesService) List(ctx context.Context) (ListNotesOutput, error) {
 
 // Create saves original content, optional free-text classification, and outgoing edges.
 func (s *NotesService) Create(ctx context.Context, in CreateNoteInput) (NoteOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return NoteOutput{}, err
-	}
 	if strings.TrimSpace(in.FullContent) == "" {
 		return NoteOutput{}, errors.New("full_content must not be blank")
 	}
@@ -67,7 +54,7 @@ func (s *NotesService) Create(ctx context.Context, in CreateNoteInput) (NoteOutp
 	if err != nil {
 		return NoteOutput{}, err
 	}
-	note, err := s.db.CreateNote(ctx, user.UUID, NoteInput{
+	note, err := s.db.CreateNote(ctx, NoteInput{
 		FullContent: in.FullContent, ShortDescription: in.ShortDescription,
 		Topic: in.Topic, Subtopic: in.Subtopic, Intent: in.Intent, Links: links,
 	})
@@ -79,10 +66,6 @@ func (s *NotesService) Create(ctx context.Context, in CreateNoteInput) (NoteOutp
 
 // Update preserves omitted fields; a supplied links list replaces all outgoing edges.
 func (s *NotesService) Update(ctx context.Context, in UpdateNoteInput) (NoteOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return NoteOutput{}, err
-	}
 	id, err := parseNoteUUID(in.NoteUUID)
 	if err != nil {
 		return NoteOutput{}, err
@@ -94,7 +77,7 @@ func (s *NotesService) Update(ctx context.Context, in UpdateNoteInput) (NoteOutp
 	if err != nil {
 		return NoteOutput{}, err
 	}
-	note, err := s.db.UpdateNote(ctx, user.UUID, id, NotePatch{
+	note, err := s.db.UpdateNote(ctx, id, NotePatch{
 		FullContent: in.FullContent, ShortDescription: in.ShortDescription,
 		Topic: in.Topic, Subtopic: in.Subtopic, Intent: in.Intent, Links: links,
 	})
@@ -106,15 +89,11 @@ func (s *NotesService) Update(ctx context.Context, in UpdateNoteInput) (NoteOutp
 
 // Delete removes one note and its incident edges, never connected notes.
 func (s *NotesService) Delete(ctx context.Context, in GetNoteInput) (DeleteNoteOutput, error) {
-	user, err := s.users.GetOwner(ctx)
-	if err != nil {
-		return DeleteNoteOutput{}, err
-	}
 	id, err := parseNoteUUID(in.NoteUUID)
 	if err != nil {
 		return DeleteNoteOutput{}, err
 	}
-	if err := s.db.DeleteNote(ctx, user.UUID, id); err != nil {
+	if err := s.db.DeleteNote(ctx, id); err != nil {
 		return DeleteNoteOutput{}, err
 	}
 	return DeleteNoteOutput{NoteUUID: id.String(), Deleted: true}, nil
@@ -151,14 +130,14 @@ func parseNoteLinks(in []NoteLinkArgument) ([]NoteLinkInput, error) {
 // noteLinkError explains foreign-key failures without exposing database internals.
 func noteLinkError(err error) error {
 	if errors.Is(err, gorm.ErrForeignKeyViolated) {
-		return errors.New("links must reference existing notes owned by this user")
+		return errors.New("links must reference existing notes")
 	}
 	return err
 }
 
 // noteOutput emits stable string identifiers and an empty array for unlinked notes.
 func noteOutput(note *Note) NoteOutput {
-	out := NoteOutput{UUID: note.UUID.String(), UserUUID: note.UserUUID.String(),
+	out := NoteOutput{UUID: note.UUID.String(),
 		FullContent: note.FullContent, ShortDescription: note.ShortDescription,
 		Topic: note.Topic, Subtopic: note.Subtopic, Intent: note.Intent,
 		Links: make([]NoteLinkArgument, len(note.Links))}

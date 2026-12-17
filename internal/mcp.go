@@ -13,7 +13,6 @@ const taskJSONSchema = `{
 	"type":"object",
 	"properties":{
 		"uuid":{"type":"string"},
-		"user_uuid":{"type":"string"},
 		"title":{"type":"string"},
 		"description":{"type":"string"},
 		"created_at":{"type":"string"},
@@ -24,24 +23,23 @@ const taskJSONSchema = `{
 		"done_at":{"type":["string","null"]},
 		"children":{"type":"array","items":{"$ref":"#/$defs/task"}}
 	},
-	"required":["uuid","user_uuid","title","description","created_at","deadline","parent_uuid","importance","status","done_at","children"]
+	"required":["uuid","title","description","created_at","deadline","parent_uuid","importance","status","done_at","children"]
 }`
 
 var taskOutputSchema = json.RawMessage(`{"type":"object","$ref":"#/$defs/task","$defs":{"task":` + taskJSONSchema + `}}`)
 var listTasksOutputSchema = json.RawMessage(`{"type":"object","properties":{"tasks":{"type":"array","items":{"$ref":"#/$defs/task"}}},"required":["tasks"],"$defs":{"task":` + taskJSONSchema + `}}`)
 
-func newMCPHandler(users *UsersService, tasks *TasksService, notes *NotesService) http.Handler {
+func newMCPHandler(tasks *TasksService, notes *NotesService) http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: "kira", Version: "0.1.0"}, nil)
-	registerMCPTools(server, users, tasks, notes)
+	registerMCPTools(server, tasks, notes)
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return server
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 }
 
-func registerMCPTools(server *mcp.Server, users *UsersService, tasks *TasksService, notes *NotesService) {
-	tools := &mcpTools{users: users, tasks: tasks, notes: notes}
+func registerMCPTools(server *mcp.Server, tasks *TasksService, notes *NotesService) {
+	tools := &mcpTools{tasks: tasks, notes: notes}
 	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "Returns pong. Used to verify the MCP connection."}, ping)
-	mcp.AddTool(server, &mcp.Tool{Name: "get_user", Description: "Look up the configured owner user. Takes no arguments and does not create users."}, tools.getUser)
 	mcp.AddTool(server, &mcp.Tool{Name: "get_task", Description: "Get a task by UUID, including status, done_at, and all nested children with their own statuses.", OutputSchema: taskOutputSchema}, tools.getTask)
 	mcp.AddTool(server, &mcp.Tool{Name: "list_tasks", Description: "List all tasks, including done tasks within their 24-hour retention window, as roots with recursively nested children and each task's status. Use this to find exact task UUIDs; never invent IDs.", OutputSchema: listTasksOutputSchema}, tools.listTasks)
 	mcp.AddTool(server, &mcp.Tool{Name: "create_task", Description: "Create a task. Set parent_uuid to create a subtask of an existing task; unfinished subtasks cannot be created under a done parent. Importance is high, normal, or low; default normal. Status is todo, in_progress, or done; default todo (done sets done_at and auto-deletes after 24 hours). Only supply a timed deadline when the user explicitly gives a time and timezone.", OutputSchema: taskOutputSchema}, tools.createTask)
@@ -56,14 +54,6 @@ func registerMCPTools(server *mcp.Server, users *UsersService, tasks *TasksServi
 
 func ping(_ context.Context, _ *mcp.CallToolRequest, _ PingInput) (*mcp.CallToolResult, PingOutput, error) {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, PingOutput{Message: "pong"}, nil
-}
-
-func (t *mcpTools) getUser(ctx context.Context, _ *mcp.CallToolRequest, _ GetUserInput) (*mcp.CallToolResult, GetUserOutput, error) {
-	user, err := t.users.GetOwner(ctx)
-	if err != nil {
-		return nil, GetUserOutput{}, err
-	}
-	return nil, GetUserOutput{UUID: user.UUID.String(), TGUserID: user.TelegramUserID}, nil
 }
 
 func (t *mcpTools) getTask(ctx context.Context, _ *mcp.CallToolRequest, in GetTaskInput) (*mcp.CallToolResult, TaskOutput, error) {

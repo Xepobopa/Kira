@@ -30,14 +30,8 @@ const (
 	TaskStatusDone       TaskStatus = "done"
 )
 
-type User struct {
-	UUID           uuid.UUID `json:"uuid" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
-	TelegramUserID int64     `json:"telegram_user_id" gorm:"not null;uniqueIndex"`
-}
-
 type Task struct {
-	UUID        uuid.UUID  `json:"uuid" gorm:"type:uuid;primaryKey;default:gen_random_uuid();uniqueIndex:idx_task_owner_uuid,priority:2"`
-	UserUUID    uuid.UUID  `json:"user_uuid" gorm:"type:uuid;not null;uniqueIndex:idx_task_owner_uuid,priority:1"`
+	UUID        uuid.UUID  `json:"uuid" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
 	Title       string     `json:"title" gorm:"not null"`
 	Description string     `json:"description" gorm:"not null"`
 	CreatedAt   time.Time  `json:"created_at" gorm:"not null;autoCreateTime"`
@@ -45,10 +39,8 @@ type Task struct {
 	ParentUUID  *uuid.UUID `json:"parent_uuid" gorm:"type:uuid;index;check:task_not_own_parent,parent_uuid IS NULL OR parent_uuid <> uuid"`
 	Importance  Importance `json:"importance" gorm:"not null;default:normal;check:task_importance,importance IN ('high','normal','low')"`
 	Status      TaskStatus `json:"status" gorm:"not null;default:todo;check:task_status,status IN ('todo','in_progress','done')"`
-	DoneAt      *time.Time `json:"done_at" gorm:"type:timestamptz;index"`
-
-	User   *User `json:"-" gorm:"foreignKey:UserUUID;references:UUID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
-	Parent *Task `json:"-" gorm:"foreignKey:UserUUID,ParentUUID;references:UserUUID,UUID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
+	DoneAt      *time.Time `json:"done_at" gorm:"type:timestamptz;index;check:task_done_at,(status = 'done') = (done_at IS NOT NULL)"`
+	Parent      *Task      `json:"-" gorm:"foreignKey:ParentUUID;references:UUID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
 }
 
 // TaskInput contains the fields used to create a task.
@@ -73,17 +65,15 @@ type TaskPatch struct {
 	Status        *TaskStatus
 }
 
-// Note stores original content and user-owned classification without AI inference.
+// Note stores original content and classification without AI inference.
 type Note struct {
-	UUID             uuid.UUID  `json:"uuid" gorm:"type:uuid;primaryKey;default:gen_random_uuid();uniqueIndex:idx_note_owner_uuid,priority:2"`
-	UserUUID         uuid.UUID  `json:"user_uuid" gorm:"type:uuid;not null;uniqueIndex:idx_note_owner_uuid,priority:1"`
+	UUID             uuid.UUID  `json:"uuid" gorm:"type:uuid;primaryKey;default:gen_random_uuid()"`
 	FullContent      string     `json:"full_content" gorm:"not null"`
 	ShortDescription string     `json:"short_description" gorm:"not null"`
 	Topic            string     `json:"topic" gorm:"not null"`
 	Subtopic         string     `json:"subtopic" gorm:"not null"`
 	Intent           string     `json:"intent" gorm:"not null"`
-	User             *User      `json:"-" gorm:"foreignKey:UserUUID;references:UUID;constraint:OnUpdate:RESTRICT,OnDelete:RESTRICT"`
-	Links            []NoteLink `json:"links" gorm:"foreignKey:UserUUID,NoteUUID;references:UserUUID,UUID"`
+	Links            []NoteLink `json:"links" gorm:"foreignKey:NoteUUID;references:UUID"`
 }
 
 type NoteLinkKind string
@@ -96,12 +86,11 @@ const (
 
 // NoteLink is an outgoing typed edge; related edges may cycle, subnote edges may not.
 type NoteLink struct {
-	UserUUID       uuid.UUID    `json:"user_uuid" gorm:"type:uuid;primaryKey"`
 	NoteUUID       uuid.UUID    `json:"note_uuid" gorm:"type:uuid;primaryKey;check:note_link_not_self,note_uuid <> target_note_uuid"`
 	TargetNoteUUID uuid.UUID    `json:"target_note_uuid" gorm:"type:uuid;primaryKey"`
 	Kind           NoteLinkKind `json:"kind" gorm:"primaryKey;check:note_link_kind,kind IN ('related','subnote')"`
-	Source         *Note        `json:"-" gorm:"foreignKey:UserUUID,NoteUUID;references:UserUUID,UUID;constraint:OnUpdate:RESTRICT,OnDelete:CASCADE"`
-	Target         *Note        `json:"-" gorm:"foreignKey:UserUUID,TargetNoteUUID;references:UserUUID,UUID;constraint:OnUpdate:RESTRICT,OnDelete:CASCADE"`
+	Source         *Note        `json:"-" gorm:"foreignKey:NoteUUID;references:UUID;constraint:OnUpdate:RESTRICT,OnDelete:CASCADE"`
+	Target         *Note        `json:"-" gorm:"foreignKey:TargetNoteUUID;references:UUID;constraint:OnUpdate:RESTRICT,OnDelete:CASCADE"`
 }
 
 type NoteLinkInput struct {
@@ -128,15 +117,8 @@ type NotePatch struct {
 	Links            []NoteLinkInput
 }
 
-type GetUserInput struct{}
-
-type GetUserOutput struct {
-	UUID     string `json:"uuid"`
-	TGUserID int64  `json:"tg_user_id"`
-}
-
 type GetTaskInput struct {
-	TaskUUID string `json:"task_uuid" jsonschema:"UUID of the task belonging to this user"`
+	TaskUUID string `json:"task_uuid" jsonschema:"UUID of the task"`
 }
 
 type ListTasksInput struct{}
@@ -145,7 +127,7 @@ type CreateTaskInput struct {
 	Title       string  `json:"title"`
 	Description string  `json:"description,omitempty"`
 	Deadline    *string `json:"deadline,omitempty" jsonschema:"RFC3339 timestamp with explicit timezone offset; omit for no deadline"`
-	ParentUUID  *string `json:"parent_uuid,omitempty" jsonschema:"UUID of a parent owned by the same user; omit for a root task"`
+	ParentUUID  *string `json:"parent_uuid,omitempty" jsonschema:"UUID of an existing parent task; omit for a root task"`
 	Importance  string  `json:"importance,omitempty" jsonschema:"high, normal, or low; defaults to normal"`
 	Status      *string `json:"status,omitempty" jsonschema:"todo, in_progress, or done; defaults to todo when omitted"`
 }
@@ -156,7 +138,7 @@ type UpdateTaskInput struct {
 	Description   *string `json:"description,omitempty" jsonschema:"Omit to preserve; empty string clears the description"`
 	Deadline      *string `json:"deadline,omitempty" jsonschema:"RFC3339 timestamp with explicit timezone offset; omit to preserve"`
 	ClearDeadline bool    `json:"clear_deadline,omitempty" jsonschema:"Remove the deadline; cannot be combined with deadline"`
-	ParentUUID    *string `json:"parent_uuid,omitempty" jsonschema:"Move under this same-user parent; omit to preserve"`
+	ParentUUID    *string `json:"parent_uuid,omitempty" jsonschema:"Move under this parent; omit to preserve"`
 	ClearParent   bool    `json:"clear_parent,omitempty" jsonschema:"Detach into a root task; cannot be combined with parent_uuid"`
 	Importance    *string `json:"importance,omitempty" jsonschema:"high, normal, or low; omit to preserve"`
 	Status        *string `json:"status,omitempty" jsonschema:"todo, in_progress, or done; omit to preserve; changes only this task"`
@@ -164,7 +146,6 @@ type UpdateTaskInput struct {
 
 type TaskOutput struct {
 	UUID        string       `json:"uuid"`
-	UserUUID    string       `json:"user_uuid"`
 	Title       string       `json:"title"`
 	Description string       `json:"description"`
 	CreatedAt   string       `json:"created_at"`
@@ -186,7 +167,7 @@ type DeleteTaskOutput struct {
 }
 
 type GetNoteInput struct {
-	NoteUUID string `json:"note_uuid" jsonschema:"UUID of a note owned by this user"`
+	NoteUUID string `json:"note_uuid" jsonschema:"UUID of the note"`
 }
 
 type ListNotesInput struct{}
@@ -217,7 +198,6 @@ type UpdateNoteInput struct {
 
 type NoteOutput struct {
 	UUID             string             `json:"uuid"`
-	UserUUID         string             `json:"user_uuid"`
 	FullContent      string             `json:"full_content"`
 	ShortDescription string             `json:"short_description"`
 	Topic            string             `json:"topic"`
@@ -227,7 +207,7 @@ type NoteOutput struct {
 }
 
 type ListNotesOutput struct {
-	Notes []NoteOutput `json:"notes" jsonschema:"All user-owned notes with outgoing links"`
+	Notes []NoteOutput `json:"notes" jsonschema:"All notes with outgoing links"`
 }
 
 type DeleteNoteOutput struct {
@@ -236,7 +216,6 @@ type DeleteNoteOutput struct {
 }
 
 type mcpTools struct {
-	users *UsersService
 	tasks *TasksService
 	notes *NotesService
 }

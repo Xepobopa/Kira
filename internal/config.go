@@ -5,13 +5,11 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 )
 
 type Config struct {
-	Port           string
-	DatabaseURL    string
-	TelegramUserID int64
+	Port        string
+	DatabaseURL string
 }
 
 // LoadConfig reads required process settings; Compose supplies the root .env.
@@ -29,9 +27,5 @@ func LoadConfig() (Config, error) {
 	if databaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is not set")
 	}
-	telegramUserID, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("TG_USER_ID")), 10, 64)
-	if err != nil || telegramUserID <= 0 {
-		return Config{}, errors.New("TG_USER_ID must be a positive numeric Telegram user ID")
-	}
-	return Config{Port: port, DatabaseURL: databaseURL, TelegramUserID: telegramUserID}, nil
+	return Config{Port: port, DatabaseURL: databaseURL}, nil
 }

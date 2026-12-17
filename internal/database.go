@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -23,7 +22,7 @@ func OpenDatabase(ctx context.Context, databaseURL string) (*Database, error) {
 		DisableAutomaticPing: true,
 		TranslateError:       true,
 		Logger:               logger.Default.LogMode(logger.Silent),
-		// Composite parent FK needs the owner/UUID unique index to exist first.
+		// Create foreign keys explicitly after all referenced tables exist.
 		DisableForeignKeyConstraintWhenMigrating: true,
 	})
 	if err != nil {
@@ -38,46 +37,18 @@ func OpenDatabase(ctx context.Context, databaseURL string) (*Database, error) {
 		return nil, fmt.Errorf("ping database: %w", err)
 	}
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.AutoMigrate(&User{}, &Task{}, &Note{}, &NoteLink{}); err != nil {
+		if err := tx.AutoMigrate(&Task{}, &Note{}, &NoteLink{}); err != nil {
 			return err
 		}
-		for _, relation := range []string{"User", "Parent"} {
-			if !tx.Migrator().HasConstraint(&Task{}, relation) {
-				if err := tx.Migrator().CreateConstraint(&Task{}, relation); err != nil {
-					return err
-				}
-			}
-		}
-		if err := tx.Exec(`UPDATE tasks SET done_at = NOW() WHERE status = ? AND done_at IS NULL`, TaskStatusDone).Error; err != nil {
+		if err := ensureForeignKey(tx, "tasks", "fk_tasks_parent", "parent_uuid", "tasks", "RESTRICT"); err != nil {
 			return err
 		}
-		if err := tx.Exec(`UPDATE tasks SET done_at = NULL WHERE status <> ? AND done_at IS NOT NULL`, TaskStatusDone).Error; err != nil {
-			return err
-		}
-		var hasDoneAtCheck bool
-		if err := tx.Raw(`SELECT EXISTS (
-			SELECT 1 FROM pg_constraint
-			WHERE conname = 'task_done_at' AND conrelid = 'tasks'::regclass
-		)`).Scan(&hasDoneAtCheck).Error; err != nil {
-			return err
-		}
-		if !hasDoneAtCheck {
-			if err := tx.Exec(`ALTER TABLE tasks ADD CONSTRAINT task_done_at CHECK ((status = 'done') = (done_at IS NOT NULL))`).Error; err != nil {
-				return err
-			}
-		}
-		for _, constraint := range []struct {
-			model any
-			name  string
-		}{
-			{&Note{}, "User"},
-			{&NoteLink{}, "Source"},
-			{&NoteLink{}, "Target"},
+		for _, edge := range []struct{ name, column string }{
+			{"fk_note_links_source", "note_uuid"},
+			{"fk_note_links_target", "target_note_uuid"},
 		} {
-			if !tx.Migrator().HasConstraint(constraint.model, constraint.name) {
-				if err := tx.Migrator().CreateConstraint(constraint.model, constraint.name); err != nil {
-					return err
-				}
+			if err := ensureForeignKey(tx, "note_links", edge.name, edge.column, "notes", "CASCADE"); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -96,61 +67,14 @@ func (d *Database) Close() error {
 	return pool.Close()
 }
 
-func (d *Database) CreateUser(ctx context.Context, telegramUserID int64) (*User, error) {
-	user := User{TelegramUserID: telegramUserID}
-	err := d.db.WithContext(ctx).Create(&user).Error
-	return &user, err
-}
-
-// EnsureUser creates the configured owner once, preserving its UUID on later starts.
-func (d *Database) EnsureUser(ctx context.Context, telegramUserID int64) (*User, error) {
-	if telegramUserID <= 0 {
-		return nil, errors.New("telegram user ID must be positive")
-	}
-	user := User{TelegramUserID: telegramUserID}
-	if err := d.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "telegram_user_id"}}, DoNothing: true,
-	}).Create(&user).Error; err != nil {
-		return nil, err
-	}
-	return d.GetUserByTelegramID(ctx, telegramUserID)
-}
-
-func (d *Database) GetUser(ctx context.Context, id uuid.UUID) (*User, error) {
-	var user User
-	err := d.db.WithContext(ctx).First(&user, "uuid = ?", id).Error
-	return &user, err
-}
-
-func (d *Database) GetUserByTelegramID(ctx context.Context, telegramUserID int64) (*User, error) {
-	var user User
-	err := d.db.WithContext(ctx).First(&user, "telegram_user_id = ?", telegramUserID).Error
-	return &user, err
-}
-
-func (d *Database) ListUsers(ctx context.Context) ([]User, error) {
-	users := make([]User, 0)
-	err := d.db.WithContext(ctx).Order("uuid").Find(&users).Error
-	return users, err
-}
-
-func (d *Database) UpdateUser(ctx context.Context, id uuid.UUID, telegramUserID int64) error {
-	return requireRow(d.db.WithContext(ctx).Model(&User{}).Where("uuid = ?", id).
-		Update("telegram_user_id", telegramUserID))
-}
-
-func (d *Database) DeleteUser(ctx context.Context, id uuid.UUID) error {
-	return requireRow(d.db.WithContext(ctx).Where("uuid = ?", id).Delete(&User{}))
-}
-
-func (d *Database) CreateTask(ctx context.Context, userID uuid.UUID, in TaskInput) (*Task, error) {
+func (d *Database) CreateTask(ctx context.Context, in TaskInput) (*Task, error) {
 	var doneAt *time.Time
 	if in.Status == TaskStatusDone {
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		doneAt = &now
 	}
 	task := Task{
-		UserUUID: userID, Title: in.Title, Description: in.Description,
+		Title: in.Title, Description: in.Description,
 		Deadline: in.Deadline, ParentUUID: in.ParentUUID, Importance: in.Importance,
 		Status: in.Status, DoneAt: doneAt,
 	}
@@ -159,11 +83,11 @@ func (d *Database) CreateTask(ctx context.Context, userID uuid.UUID, in TaskInpu
 		return &task, err
 	}
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockUserRow(tx, userID); err != nil {
+		if err := lockTaskHierarchy(tx); err != nil {
 			return err
 		}
 		if in.Status != TaskStatusDone {
-			if err := ensureAncestorsNotDone(tx, userID, *in.ParentUUID); err != nil {
+			if err := ensureAncestorsNotDone(tx, *in.ParentUUID); err != nil {
 				return err
 			}
 		}
@@ -172,31 +96,31 @@ func (d *Database) CreateTask(ctx context.Context, userID uuid.UUID, in TaskInpu
 	return &task, err
 }
 
-func (d *Database) GetTask(ctx context.Context, userID, id uuid.UUID) (*Task, error) {
+func (d *Database) GetTask(ctx context.Context, id uuid.UUID) (*Task, error) {
 	var task Task
-	err := d.db.WithContext(ctx).First(&task, "user_uuid = ? AND uuid = ?", userID, id).Error
+	err := d.db.WithContext(ctx).First(&task, "uuid = ?", id).Error
 	return &task, err
 }
 
-func (d *Database) ListTasks(ctx context.Context, userID uuid.UUID) ([]Task, error) {
+func (d *Database) ListTasks(ctx context.Context) ([]Task, error) {
 	tasks := make([]Task, 0)
-	err := d.db.WithContext(ctx).Where("user_uuid = ?", userID).
+	err := d.db.WithContext(ctx).
 		Order("created_at, uuid").Find(&tasks).Error
 	return tasks, err
 }
 
-// UpdateTask atomically patches mutable fields without changing ownership or creation time.
-func (d *Database) UpdateTask(ctx context.Context, userID, id uuid.UUID, in TaskPatch) (*Task, error) {
+// UpdateTask atomically patches mutable fields without changing creation time.
+func (d *Database) UpdateTask(ctx context.Context, id uuid.UUID, in TaskPatch) (*Task, error) {
 	if in.Deadline != nil && in.ClearDeadline || in.ParentUUID != nil && in.ClearParent {
 		return nil, errors.New("cannot set and clear the same field")
 	}
 	var task Task
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Serialize reparenting and status checks per user so concurrent updates stay consistent.
-		if err := lockUserRow(tx, userID); err != nil {
+		// Serialize reparenting and status checks so concurrent updates stay consistent.
+		if err := lockTaskHierarchy(tx); err != nil {
 			return err
 		}
-		if err := tx.First(&task, "user_uuid = ? AND uuid = ?", userID, id).Error; err != nil {
+		if err := tx.First(&task, "uuid = ?", id).Error; err != nil {
 			return err
 		}
 		changes := make(map[string]any)
@@ -229,12 +153,12 @@ func (d *Database) UpdateTask(ctx context.Context, userID, id uuid.UUID, in Task
 			return errors.New("provide at least one field to update")
 		}
 		if in.ParentUUID != nil {
-			if err := ensureNoParentCycle(tx, userID, id, *in.ParentUUID); err != nil {
+			if err := ensureNoParentCycle(tx, id, *in.ParentUUID); err != nil {
 				return err
 			}
 		}
 		if in.Status != nil && *in.Status == TaskStatusDone {
-			if err := ensureNoUnfinishedDescendants(tx, userID, id); err != nil {
+			if err := ensureNoUnfinishedDescendants(tx, id); err != nil {
 				return err
 			}
 		}
@@ -249,16 +173,16 @@ func (d *Database) UpdateTask(ctx context.Context, userID, id uuid.UUID, in Task
 			nextParentUUID = in.ParentUUID
 		}
 		if nextStatus != TaskStatusDone && nextParentUUID != nil {
-			if err := ensureAncestorsNotDone(tx, userID, *nextParentUUID); err != nil {
+			if err := ensureAncestorsNotDone(tx, *nextParentUUID); err != nil {
 				return err
 			}
 		}
-		if err := tx.Model(&Task{}).Where("user_uuid = ? AND uuid = ?", userID, id).Updates(changes).Error; err != nil {
+		if err := tx.Model(&Task{}).Where("uuid = ?", id).Updates(changes).Error; err != nil {
 			return err
 		}
 		// Scan into a fresh value so SQL NULLs cannot retain pre-update pointers.
 		task = Task{}
-		return tx.First(&task, "user_uuid = ? AND uuid = ?", userID, id).Error
+		return tx.First(&task, "uuid = ?", id).Error
 	})
 	return &task, err
 }
@@ -276,8 +200,7 @@ func (d *Database) DeleteExpiredDoneTasks(ctx context.Context, cutoff time.Time)
 				  AND t.done_at <= ?
 				  AND NOT EXISTS (
 					SELECT 1 FROM tasks child
-					WHERE child.user_uuid = t.user_uuid
-					  AND child.parent_uuid = t.uuid
+					WHERE child.parent_uuid = t.uuid
 				  )`, TaskStatusDone, cutoff)
 			if res.Error != nil {
 				return res.Error
@@ -291,18 +214,17 @@ func (d *Database) DeleteExpiredDoneTasks(ctx context.Context, cutoff time.Time)
 	return totalDeleted, err
 }
 
-func lockUserRow(tx *gorm.DB, userID uuid.UUID) error {
-	var user User
-	return tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&user, "uuid = ?", userID).Error
+func lockTaskHierarchy(tx *gorm.DB) error {
+	return tx.Exec("SELECT pg_advisory_xact_lock(718492602)").Error
 }
 
-func ensureNoParentCycle(tx *gorm.DB, userID, taskID, parentID uuid.UUID) error {
+func ensureNoParentCycle(tx *gorm.DB, taskID, parentID uuid.UUID) error {
 	var count int64
 	if err := tx.Raw(`WITH RECURSIVE ancestors AS (
-		SELECT uuid, parent_uuid FROM tasks WHERE user_uuid = ? AND uuid = ?
+		SELECT uuid, parent_uuid FROM tasks WHERE uuid = ?
 		UNION
-		SELECT t.uuid, t.parent_uuid FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid WHERE t.user_uuid = ?
-	) SELECT count(*) FROM ancestors WHERE uuid = ?`, userID, parentID, userID, taskID).Scan(&count).Error; err != nil {
+		SELECT t.uuid, t.parent_uuid FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid
+	) SELECT count(*) FROM ancestors WHERE uuid = ?`, parentID, taskID).Scan(&count).Error; err != nil {
 		return err
 	}
 	if count != 0 {
@@ -311,13 +233,13 @@ func ensureNoParentCycle(tx *gorm.DB, userID, taskID, parentID uuid.UUID) error 
 	return nil
 }
 
-func ensureNoUnfinishedDescendants(tx *gorm.DB, userID, taskID uuid.UUID) error {
+func ensureNoUnfinishedDescendants(tx *gorm.DB, taskID uuid.UUID) error {
 	var unfinished int64
 	if err := tx.Raw(`WITH RECURSIVE descendants AS (
-		SELECT uuid, status FROM tasks WHERE user_uuid = ? AND parent_uuid = ?
+		SELECT uuid, status FROM tasks WHERE parent_uuid = ?
 		UNION
-		SELECT t.uuid, t.status FROM tasks t JOIN descendants d ON t.parent_uuid = d.uuid WHERE t.user_uuid = ?
-	) SELECT count(*) FROM descendants WHERE status <> ?`, userID, taskID, userID, TaskStatusDone).Scan(&unfinished).Error; err != nil {
+		SELECT t.uuid, t.status FROM tasks t JOIN descendants d ON t.parent_uuid = d.uuid
+	) SELECT count(*) FROM descendants WHERE status <> ?`, taskID, TaskStatusDone).Scan(&unfinished).Error; err != nil {
 		return err
 	}
 	if unfinished > 0 {
@@ -326,13 +248,13 @@ func ensureNoUnfinishedDescendants(tx *gorm.DB, userID, taskID uuid.UUID) error 
 	return nil
 }
 
-func ensureAncestorsNotDone(tx *gorm.DB, userID, parentID uuid.UUID) error {
+func ensureAncestorsNotDone(tx *gorm.DB, parentID uuid.UUID) error {
 	var doneAncestors int64
 	if err := tx.Raw(`WITH RECURSIVE ancestors AS (
-		SELECT uuid, parent_uuid, status FROM tasks WHERE user_uuid = ? AND uuid = ?
+		SELECT uuid, parent_uuid, status FROM tasks WHERE uuid = ?
 		UNION
-		SELECT t.uuid, t.parent_uuid, t.status FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid WHERE t.user_uuid = ?
-	) SELECT count(*) FROM ancestors WHERE status = ?`, userID, parentID, userID, TaskStatusDone).Scan(&doneAncestors).Error; err != nil {
+		SELECT t.uuid, t.parent_uuid, t.status FROM tasks t JOIN ancestors a ON t.uuid = a.parent_uuid
+	) SELECT count(*) FROM ancestors WHERE status = ?`, parentID, TaskStatusDone).Scan(&doneAncestors).Error; err != nil {
 		return err
 	}
 	if doneAncestors > 0 {
@@ -341,44 +263,44 @@ func ensureAncestorsNotDone(tx *gorm.DB, userID, parentID uuid.UUID) error {
 	return nil
 }
 
-func (d *Database) DeleteTask(ctx context.Context, userID, id uuid.UUID) error {
-	return requireRow(d.db.WithContext(ctx).Where("user_uuid = ? AND uuid = ?", userID, id).Delete(&Task{}))
+func (d *Database) DeleteTask(ctx context.Context, id uuid.UUID) error {
+	return requireRow(d.db.WithContext(ctx).Where("uuid = ?", id).Delete(&Task{}))
 }
 
-// CreateNote saves a note and its outgoing links atomically for an existing user.
-func (d *Database) CreateNote(ctx context.Context, userID uuid.UUID, in NoteInput) (*Note, error) {
+// CreateNote saves a note and its outgoing links atomically.
+func (d *Database) CreateNote(ctx context.Context, in NoteInput) (*Note, error) {
 	note := Note{
-		UserUUID: userID, FullContent: in.FullContent, ShortDescription: in.ShortDescription,
+		FullContent: in.FullContent, ShortDescription: in.ShortDescription,
 		Topic: in.Topic, Subtopic: in.Subtopic, Intent: in.Intent,
 	}
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&note).Error; err != nil {
 			return err
 		}
-		return replaceNoteLinks(tx, userID, note.UUID, in.Links)
+		return replaceNoteLinks(tx, note.UUID, in.Links)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return d.GetNote(ctx, userID, note.UUID)
+	return d.GetNote(ctx, note.UUID)
 }
 
-// GetNote returns a user-owned note with its outgoing links, not expanded content.
-func (d *Database) GetNote(ctx context.Context, userID, id uuid.UUID) (*Note, error) {
+// GetNote returns a note with its outgoing links, not expanded content.
+func (d *Database) GetNote(ctx context.Context, id uuid.UUID) (*Note, error) {
 	var note Note
-	err := noteQuery(d.db.WithContext(ctx)).First(&note, "user_uuid = ? AND uuid = ?", userID, id).Error
+	err := noteQuery(d.db.WithContext(ctx)).First(&note, "uuid = ?", id).Error
 	return &note, err
 }
 
-// ListNotes returns all notes owned by the user with deterministic outgoing links.
-func (d *Database) ListNotes(ctx context.Context, userID uuid.UUID) ([]Note, error) {
+// ListNotes returns all notes with deterministic outgoing links.
+func (d *Database) ListNotes(ctx context.Context) ([]Note, error) {
 	notes := make([]Note, 0)
-	err := noteQuery(d.db.WithContext(ctx)).Where("user_uuid = ?", userID).Order("uuid").Find(&notes).Error
+	err := noteQuery(d.db.WithContext(ctx)).Order("uuid").Find(&notes).Error
 	return notes, err
 }
 
 // UpdateNote patches supplied fields and optionally replaces all outgoing links.
-func (d *Database) UpdateNote(ctx context.Context, userID, id uuid.UUID, in NotePatch) (*Note, error) {
+func (d *Database) UpdateNote(ctx context.Context, id uuid.UUID, in NotePatch) (*Note, error) {
 	changes := make(map[string]any)
 	for column, value := range map[string]*string{
 		"full_content": in.FullContent, "short_description": in.ShortDescription,
@@ -393,28 +315,28 @@ func (d *Database) UpdateNote(ctx context.Context, userID, id uuid.UUID, in Note
 	}
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var note Note
-		if err := tx.First(&note, "user_uuid = ? AND uuid = ?", userID, id).Error; err != nil {
+		if err := tx.First(&note, "uuid = ?", id).Error; err != nil {
 			return err
 		}
 		if len(changes) != 0 {
-			if err := tx.Model(&Note{}).Where("user_uuid = ? AND uuid = ?", userID, id).Updates(changes).Error; err != nil {
+			if err := tx.Model(&Note{}).Where("uuid = ?", id).Updates(changes).Error; err != nil {
 				return err
 			}
 		}
 		if in.Links != nil {
-			return replaceNoteLinks(tx, userID, id, in.Links)
+			return replaceNoteLinks(tx, id, in.Links)
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return d.GetNote(ctx, userID, id)
+	return d.GetNote(ctx, id)
 }
 
 // DeleteNote removes only this note; incident edges cascade, connected notes survive.
-func (d *Database) DeleteNote(ctx context.Context, userID, id uuid.UUID) error {
-	return requireRow(d.db.WithContext(ctx).Where("user_uuid = ? AND uuid = ?", userID, id).Delete(&Note{}))
+func (d *Database) DeleteNote(ctx context.Context, id uuid.UUID) error {
+	return requireRow(d.db.WithContext(ctx).Where("uuid = ?", id).Delete(&Note{}))
 }
 
 func noteQuery(tx *gorm.DB) *gorm.DB {
@@ -424,8 +346,8 @@ func noteQuery(tx *gorm.DB) *gorm.DB {
 }
 
 // replaceNoteLinks runs inside a transaction; failed replacements roll back.
-func replaceNoteLinks(tx *gorm.DB, userID, id uuid.UUID, links []NoteLinkInput) error {
-	if err := tx.Where("user_uuid = ? AND note_uuid = ?", userID, id).Delete(&NoteLink{}).Error; err != nil {
+func replaceNoteLinks(tx *gorm.DB, id uuid.UUID, links []NoteLinkInput) error {
+	if err := tx.Where("note_uuid = ?", id).Delete(&NoteLink{}).Error; err != nil {
 		return err
 	}
 	for _, link := range links {
@@ -436,16 +358,16 @@ func replaceNoteLinks(tx *gorm.DB, userID, id uuid.UUID, links []NoteLinkInput) 
 				UNION
 				SELECT l.target_note_uuid FROM note_links l
 				JOIN descendants d ON l.note_uuid = d.uuid
-				WHERE l.user_uuid = ? AND l.kind = 'subnote'
+				WHERE l.kind = 'subnote'
 			) SELECT EXISTS(SELECT 1 FROM descendants WHERE uuid = ?)`,
-				link.TargetNoteUUID, userID, id).Scan(&cycle).Error; err != nil {
+				link.TargetNoteUUID, id).Scan(&cycle).Error; err != nil {
 				return err
 			}
 			if cycle {
 				return errors.New("subnote link would create a cycle")
 			}
 		}
-		edge := NoteLink{UserUUID: userID, NoteUUID: id, TargetNoteUUID: link.TargetNoteUUID, Kind: link.Kind}
+		edge := NoteLink{NoteUUID: id, TargetNoteUUID: link.TargetNoteUUID, Kind: link.Kind}
 		if err := tx.Create(&edge).Error; err != nil {
 			return err
 		}
@@ -461,4 +383,13 @@ func requireRow(result *gorm.DB) error {
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// ensureForeignKey bypasses ambiguous GORM inverse associations by naming the
+// actual table and column. Arguments are internal schema constants, not input.
+func ensureForeignKey(tx *gorm.DB, table, name, column, target, onDelete string) error {
+	if tx.Migrator().HasConstraint(table, name) {
+		return nil
+	}
+	return tx.Exec(fmt.Sprintf("ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s(uuid) ON UPDATE RESTRICT ON DELETE %s", table, name, column, target, onDelete)).Error
 }
