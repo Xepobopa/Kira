@@ -39,8 +39,8 @@ services:
     volumes:
       - ./agent:/src:ro
       - hermes-data:/opt/data
-      - ./scripts/morning-schedule.py:/opt/data/morning-schedule.py:ro
-      - ./scripts/key_balance.py:/opt/data/key_balance.py:ro
+      - ./scripts/py/morning-schedule.py:/opt/data/morning-schedule.py:ro
+      - ./scripts/py/key_balance.py:/opt/data/key_balance.py:ro
     command:
       - -c
       - >-
@@ -67,8 +67,8 @@ services:
     volumes:
       - ./agent:/src:ro
       - hermes-data:/opt/data
-      - ./scripts/morning-schedule.py:/opt/data/morning-schedule.py:ro
-      - ./scripts/key_balance.py:/opt/data/key_balance.py:ro
+      - ./scripts/py/morning-schedule.py:/opt/data/morning-schedule.py:ro
+      - ./scripts/py/key_balance.py:/opt/data/key_balance.py:ro
 
   backend:
     build:
