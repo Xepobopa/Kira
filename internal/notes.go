@@ -5,17 +5,19 @@ import (
 	"errors"
 	"strings"
 
+	"kira/internal/database"
+
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 // NotesService validates and coordinates note operations.
 type NotesService struct {
-	db *Database
+	db *database.Info
 }
 
-// NewNotesService uses the shared database.
-func NewNotesService(db *Database) *NotesService {
+// NewNotesService uses the Info persistence service.
+func NewNotesService(db *database.Info) *NotesService {
 	return &NotesService{db: db}
 }
 
@@ -54,7 +56,7 @@ func (s *NotesService) Create(ctx context.Context, in CreateNoteInput) (NoteOutp
 	if err != nil {
 		return NoteOutput{}, err
 	}
-	note, err := s.db.CreateNote(ctx, NoteInput{
+	note, err := s.db.CreateNote(ctx, database.NoteInput{
 		FullContent: in.FullContent, ShortDescription: in.ShortDescription,
 		Topic: in.Topic, Subtopic: in.Subtopic, Intent: in.Intent, Links: links,
 	})
@@ -77,7 +79,7 @@ func (s *NotesService) Update(ctx context.Context, in UpdateNoteInput) (NoteOutp
 	if err != nil {
 		return NoteOutput{}, err
 	}
-	note, err := s.db.UpdateNote(ctx, id, NotePatch{
+	note, err := s.db.UpdateNote(ctx, id, database.NotePatch{
 		FullContent: in.FullContent, ShortDescription: in.ShortDescription,
 		Topic: in.Topic, Subtopic: in.Subtopic, Intent: in.Intent, Links: links,
 	})
@@ -109,20 +111,20 @@ func parseNoteUUID(value string) (uuid.UUID, error) {
 }
 
 // parseNoteLinks preserves nil versus empty arrays for patch replacement semantics.
-func parseNoteLinks(in []NoteLinkArgument) ([]NoteLinkInput, error) {
+func parseNoteLinks(in []NoteLinkArgument) ([]database.NoteLinkInput, error) {
 	if in == nil {
 		return nil, nil
 	}
-	links := make([]NoteLinkInput, len(in))
+	links := make([]database.NoteLinkInput, len(in))
 	for i := range in {
 		id, err := parseNoteUUID(in[i].TargetNoteUUID)
 		if err != nil {
 			return nil, err
 		}
-		if in[i].Kind != NoteLinkRelated && in[i].Kind != NoteLinkSubnote {
+		if in[i].Kind != database.NoteLinkRelated && in[i].Kind != database.NoteLinkSubnote {
 			return nil, errors.New("link kind must be related or subnote")
 		}
-		links[i] = NoteLinkInput{TargetNoteUUID: id, Kind: in[i].Kind}
+		links[i] = database.NoteLinkInput{TargetNoteUUID: id, Kind: in[i].Kind}
 	}
 	return links, nil
 }
@@ -136,7 +138,7 @@ func noteLinkError(err error) error {
 }
 
 // noteOutput emits stable string identifiers and an empty array for unlinked notes.
-func noteOutput(note *Note) NoteOutput {
+func noteOutput(note *database.Note) NoteOutput {
 	out := NoteOutput{UUID: note.UUID.String(),
 		FullContent: note.FullContent, ShortDescription: note.ShortDescription,
 		Topic: note.Topic, Subtopic: note.Subtopic, Intent: note.Intent,
