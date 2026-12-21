@@ -1,6 +1,10 @@
 # Dev override: Kira runs from source with the repo bind-mounted, so edits apply
 # on restart. Hermes uses the locally installed nousresearch/hermes-agent:latest.
 services:
+  postgres:
+    ports:
+      - "5432:5432"
+
   agent:
     image: nousresearch/hermes-agent:latest
 

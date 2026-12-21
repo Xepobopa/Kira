@@ -7,17 +7,19 @@ import (
 	"strings"
 	"time"
 
+	"kira/internal/database"
+
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 // TasksService coordinates task operations and assembles task hierarchies.
 type TasksService struct {
-	db *Database
+	db *database.Info
 }
 
-// NewTasksService creates a task service using the shared database.
-func NewTasksService(db *Database) *TasksService {
+// NewTasksService creates a task service using the Info persistence service.
+func NewTasksService(db *database.Info) *TasksService {
 	return &TasksService{db: db}
 }
 
@@ -58,21 +60,21 @@ func (s *TasksService) Create(ctx context.Context, in CreateTaskInput) (TaskOutp
 	if err != nil {
 		return TaskOutput{}, err
 	}
-	importance := Importance(in.Importance)
+	importance := database.Importance(in.Importance)
 	if importance == "" {
-		importance = ImportanceNormal
+		importance = database.ImportanceNormal
 	}
 	if err := validateImportance(importance); err != nil {
 		return TaskOutput{}, err
 	}
-	status := TaskStatusTodo
+	status := database.TaskStatusTodo
 	if in.Status != nil {
-		status = TaskStatus(*in.Status)
+		status = database.TaskStatus(*in.Status)
 	}
 	if err := validateTaskStatus(status); err != nil {
 		return TaskOutput{}, err
 	}
-	task, err := s.db.CreateTask(ctx, TaskInput{
+	task, err := s.db.CreateTask(ctx, database.TaskInput{
 		Title: in.Title, Description: in.Description, Deadline: deadline, ParentUUID: parent, Importance: importance,
 		Status: status,
 	})
@@ -97,17 +99,17 @@ func (s *TasksService) Update(ctx context.Context, in UpdateTaskInput) (TaskOutp
 	if err != nil {
 		return TaskOutput{}, err
 	}
-	patch := TaskPatch{Title: in.Title, Description: in.Description, Deadline: deadline,
+	patch := database.TaskPatch{Title: in.Title, Description: in.Description, Deadline: deadline,
 		ParentUUID: parent, ClearDeadline: in.ClearDeadline, ClearParent: in.ClearParent}
 	if in.Importance != nil {
-		importance := Importance(*in.Importance)
+		importance := database.Importance(*in.Importance)
 		if err := validateImportance(importance); err != nil {
 			return TaskOutput{}, err
 		}
 		patch.Importance = &importance
 	}
 	if in.Status != nil {
-		status := TaskStatus(*in.Status)
+		status := database.TaskStatus(*in.Status)
 		if err := validateTaskStatus(status); err != nil {
 			return TaskOutput{}, err
 		}
@@ -168,16 +170,16 @@ func parseTaskFields(deadline, parent *string) (*time.Time, *uuid.UUID, error) {
 }
 
 // validateImportance accepts only high, normal, and low importance.
-func validateImportance(value Importance) error {
-	if value != ImportanceHigh && value != ImportanceNormal && value != ImportanceLow {
+func validateImportance(value database.Importance) error {
+	if value != database.ImportanceHigh && value != database.ImportanceNormal && value != database.ImportanceLow {
 		return errors.New("importance must be high, normal, or low")
 	}
 	return nil
 }
 
 // validateTaskStatus rejects unknown statuses without changing any related task.
-func validateTaskStatus(value TaskStatus) error {
-	if value != TaskStatusTodo && value != TaskStatusInProgress && value != TaskStatusDone {
+func validateTaskStatus(value database.TaskStatus) error {
+	if value != database.TaskStatusTodo && value != database.TaskStatusInProgress && value != database.TaskStatusDone {
 		return errors.New("status must be todo, in_progress, or done")
 	}
 	return nil
@@ -193,7 +195,7 @@ func parentError(err error) error {
 }
 
 // taskOutput loads tasks and builds the selected task's complete subtree.
-func (s *TasksService) taskOutput(ctx context.Context, task *Task) (TaskOutput, error) {
+func (s *TasksService) taskOutput(ctx context.Context, task *database.Task) (TaskOutput, error) {
 	tasks, err := s.db.ListTasks(ctx)
 	if err != nil {
 		return TaskOutput{}, err
@@ -203,8 +205,8 @@ func (s *TasksService) taskOutput(ctx context.Context, task *Task) (TaskOutput, 
 
 // indexChildren groups tasks by parent UUID, using uuid.Nil for root tasks.
 // Entries point into the supplied slice and retain its task ordering.
-func indexChildren(tasks []Task) map[uuid.UUID][]*Task {
-	children := make(map[uuid.UUID][]*Task)
+func indexChildren(tasks []database.Task) map[uuid.UUID][]*database.Task {
+	children := make(map[uuid.UUID][]*database.Task)
 	for i := range tasks {
 		task := &tasks[i]
 		parent := uuid.Nil
@@ -218,7 +220,7 @@ func indexChildren(tasks []Task) map[uuid.UUID][]*Task {
 
 // taskOutput converts a stored task and its indexed descendants into a nested response.
 // Leaf tasks have an empty children array; absent deadlines and parents remain nil.
-func taskOutput(task *Task, children map[uuid.UUID][]*Task) TaskOutput {
+func taskOutput(task *database.Task, children map[uuid.UUID][]*database.Task) TaskOutput {
 	out := TaskOutput{
 		UUID: task.UUID.String(), Title: task.Title,
 		Description: task.Description, CreatedAt: task.CreatedAt.Format(time.RFC3339Nano),
