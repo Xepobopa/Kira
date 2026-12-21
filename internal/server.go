@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"kira/internal/api"
+	"kira/internal/database"
 )
 
 const (
@@ -17,32 +20,37 @@ const (
 
 // Run opens the database, migrates its schema, and serves HTTP until cancellation.
 func Run(ctx context.Context, cfg Config) error {
+	off, err := api.NewOpenFoodFacts(cfg.OpenFoodFactsUserAgent, nil)
+	if err != nil {
+		return fmt.Errorf("initialize Open Food Facts: %w", err)
+	}
 	dbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	db, err := OpenDatabase(dbCtx, cfg.DatabaseURL)
+	db, err := database.OpenDatabase(dbCtx, cfg.DatabaseURL)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("initialize database: %w", err)
 	}
 	defer db.Close()
 
-	cleanupDoneTasks(ctx, db, doneTaskRetention)
+	cleanupDoneTasks(ctx, &db.Info, doneTaskRetention)
 	cleanupCtx, stopCleanup := context.WithCancel(ctx)
 	var cleanupWG sync.WaitGroup
 	cleanupWG.Add(1)
 	go func() {
 		defer cleanupWG.Done()
-		runDoneTaskCleanup(cleanupCtx, db, doneTaskCleanupInterval, doneTaskRetention)
+		runDoneTaskCleanup(cleanupCtx, &db.Info, doneTaskCleanupInterval, doneTaskRetention)
 	}()
 
-	tasks := NewTasksService(db)
-	notes := NewNotesService(db)
-	err = serve(ctx, newServer(":"+cfg.Port, tasks, notes))
+	tasks := NewTasksService(&db.Info)
+	notes := NewNotesService(&db.Info)
+	food := NewFoodService(&db.Food, off)
+	err = serve(ctx, newServer(":"+cfg.Port, tasks, notes, food))
 	stopCleanup()
 	cleanupWG.Wait()
 	return err
 }
 
-func runDoneTaskCleanup(ctx context.Context, db *Database, interval, retention time.Duration) {
+func runDoneTaskCleanup(ctx context.Context, db *database.Info, interval, retention time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -55,7 +63,7 @@ func runDoneTaskCleanup(ctx context.Context, db *Database, interval, retention t
 	}
 }
 
-func cleanupDoneTasks(ctx context.Context, db *Database, retention time.Duration) {
+func cleanupDoneTasks(ctx context.Context, db *database.Info, retention time.Duration) {
 	cleanupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if _, err := db.DeleteExpiredDoneTasks(cleanupCtx, time.Now().UTC().Add(-retention)); err != nil && !errors.Is(err, context.Canceled) {
@@ -63,9 +71,9 @@ func cleanupDoneTasks(ctx context.Context, db *Database, retention time.Duration
 	}
 }
 
-func newServer(addr string, tasks *TasksService, notes *NotesService) *http.Server {
+func newServer(addr string, tasks *TasksService, notes *NotesService, food *FoodService) *http.Server {
 	mux := http.NewServeMux()
-	registerRoutes(mux, tasks, notes)
+	registerRoutes(mux, tasks, notes, food)
 
 	return &http.Server{
 		Addr:              addr,

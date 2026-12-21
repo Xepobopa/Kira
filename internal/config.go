@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 )
 
 type Config struct {
-	Port        string
-	DatabaseURL string
+	Port                   string
+	DatabaseURL            string
+	OpenFoodFactsUserAgent string
 }
 
 // LoadConfig reads required process settings; Compose supplies the root .env.
@@ -27,5 +29,9 @@ func LoadConfig() (Config, error) {
 	if databaseURL == "" {
 		return Config{}, errors.New("DATABASE_URL is not set")
 	}
-	return Config{Port: port, DatabaseURL: databaseURL}, nil
+	userAgent := strings.TrimSpace(os.Getenv("OPEN_FOOD_FACTS_USER_AGENT"))
+	if userAgent == "" {
+		return Config{}, errors.New("OPEN_FOOD_FACTS_USER_AGENT is not set")
+	}
+	return Config{Port: port, DatabaseURL: databaseURL, OpenFoodFactsUserAgent: userAgent}, nil
 }

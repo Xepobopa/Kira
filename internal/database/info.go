@@ -1,4 +1,4 @@
-package internal
+package database
 
 import (
 	"context"
@@ -7,67 +7,33 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-// Database owns the PostgreSQL connection pool. CRUD errors preserve gorm.ErrRecordNotFound.
-type Database struct {
+// Info persists tasks and notes. CRUD errors preserve gorm.ErrRecordNotFound.
+type Info struct {
 	db *gorm.DB
 }
 
-func OpenDatabase(ctx context.Context, databaseURL string) (*Database, error) {
-	db, err := gorm.Open(postgres.Open(databaseURL), &gorm.Config{
-		DisableAutomaticPing: true,
-		TranslateError:       true,
-		Logger:               logger.Default.LogMode(logger.Silent),
-		// Create foreign keys explicitly after all referenced tables exist.
-		DisableForeignKeyConstraintWhenMigrating: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open database: %w", err)
-	}
-	pool, err := db.DB()
-	if err != nil {
-		return nil, err
-	}
-	if err := pool.PingContext(ctx); err != nil {
-		_ = pool.Close()
-		return nil, fmt.Errorf("ping database: %w", err)
-	}
-	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.AutoMigrate(&Task{}, &Note{}, &NoteLink{}); err != nil {
-			return err
-		}
-		if err := ensureForeignKey(tx, "tasks", "fk_tasks_parent", "parent_uuid", "tasks", "RESTRICT"); err != nil {
-			return err
-		}
-		for _, edge := range []struct{ name, column string }{
-			{"fk_note_links_source", "note_uuid"},
-			{"fk_note_links_target", "target_note_uuid"},
-		} {
-			if err := ensureForeignKey(tx, "note_links", edge.name, edge.column, "notes", "CASCADE"); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		_ = pool.Close()
-		return nil, fmt.Errorf("migrate database: %w", err)
-	}
-	return &Database{db: db}, nil
-}
-
-func (d *Database) Close() error {
-	pool, err := d.db.DB()
-	if err != nil {
+func migrateInfo(tx *gorm.DB) error {
+	if err := tx.AutoMigrate(&Task{}, &Note{}, &NoteLink{}); err != nil {
 		return err
 	}
-	return pool.Close()
+	if err := ensureForeignKey(tx, "tasks", "fk_tasks_parent", "parent_uuid", "tasks", "RESTRICT"); err != nil {
+		return err
+	}
+	for _, edge := range []struct{ name, column string }{
+		{"fk_note_links_source", "note_uuid"},
+		{"fk_note_links_target", "target_note_uuid"},
+	} {
+		if err := ensureForeignKey(tx, "note_links", edge.name, edge.column, "notes", "CASCADE"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (d *Database) CreateTask(ctx context.Context, in TaskInput) (*Task, error) {
+func (d *Info) CreateTask(ctx context.Context, in TaskInput) (*Task, error) {
 	var doneAt *time.Time
 	if in.Status == TaskStatusDone {
 		now := time.Now().UTC().Truncate(time.Microsecond)
@@ -96,13 +62,13 @@ func (d *Database) CreateTask(ctx context.Context, in TaskInput) (*Task, error) 
 	return &task, err
 }
 
-func (d *Database) GetTask(ctx context.Context, id uuid.UUID) (*Task, error) {
+func (d *Info) GetTask(ctx context.Context, id uuid.UUID) (*Task, error) {
 	var task Task
 	err := d.db.WithContext(ctx).First(&task, "uuid = ?", id).Error
 	return &task, err
 }
 
-func (d *Database) ListTasks(ctx context.Context) ([]Task, error) {
+func (d *Info) ListTasks(ctx context.Context) ([]Task, error) {
 	tasks := make([]Task, 0)
 	err := d.db.WithContext(ctx).
 		Order("created_at, uuid").Find(&tasks).Error
@@ -110,7 +76,7 @@ func (d *Database) ListTasks(ctx context.Context) ([]Task, error) {
 }
 
 // UpdateTask atomically patches mutable fields without changing creation time.
-func (d *Database) UpdateTask(ctx context.Context, id uuid.UUID, in TaskPatch) (*Task, error) {
+func (d *Info) UpdateTask(ctx context.Context, id uuid.UUID, in TaskPatch) (*Task, error) {
 	if in.Deadline != nil && in.ClearDeadline || in.ParentUUID != nil && in.ClearParent {
 		return nil, errors.New("cannot set and clear the same field")
 	}
@@ -189,7 +155,7 @@ func (d *Database) UpdateTask(ctx context.Context, id uuid.UUID, in TaskPatch) (
 
 // DeleteExpiredDoneTasks removes done tasks completed on or before cutoff,
 // deleting leaf tasks iteratively so completed hierarchies satisfy RESTRICT FKs.
-func (d *Database) DeleteExpiredDoneTasks(ctx context.Context, cutoff time.Time) (int64, error) {
+func (d *Info) DeleteExpiredDoneTasks(ctx context.Context, cutoff time.Time) (int64, error) {
 	var totalDeleted int64
 	err := d.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for {
@@ -263,12 +229,12 @@ func ensureAncestorsNotDone(tx *gorm.DB, parentID uuid.UUID) error {
 	return nil
 }
 
-func (d *Database) DeleteTask(ctx context.Context, id uuid.UUID) error {
+func (d *Info) DeleteTask(ctx context.Context, id uuid.UUID) error {
 	return requireRow(d.db.WithContext(ctx).Where("uuid = ?", id).Delete(&Task{}))
 }
 
 // CreateNote saves a note and its outgoing links atomically.
-func (d *Database) CreateNote(ctx context.Context, in NoteInput) (*Note, error) {
+func (d *Info) CreateNote(ctx context.Context, in NoteInput) (*Note, error) {
 	note := Note{
 		FullContent: in.FullContent, ShortDescription: in.ShortDescription,
 		Topic: in.Topic, Subtopic: in.Subtopic, Intent: in.Intent,
@@ -286,21 +252,21 @@ func (d *Database) CreateNote(ctx context.Context, in NoteInput) (*Note, error) 
 }
 
 // GetNote returns a note with its outgoing links, not expanded content.
-func (d *Database) GetNote(ctx context.Context, id uuid.UUID) (*Note, error) {
+func (d *Info) GetNote(ctx context.Context, id uuid.UUID) (*Note, error) {
 	var note Note
 	err := noteQuery(d.db.WithContext(ctx)).First(&note, "uuid = ?", id).Error
 	return &note, err
 }
 
 // ListNotes returns all notes with deterministic outgoing links.
-func (d *Database) ListNotes(ctx context.Context) ([]Note, error) {
+func (d *Info) ListNotes(ctx context.Context) ([]Note, error) {
 	notes := make([]Note, 0)
 	err := noteQuery(d.db.WithContext(ctx)).Order("uuid").Find(&notes).Error
 	return notes, err
 }
 
 // UpdateNote patches supplied fields and optionally replaces all outgoing links.
-func (d *Database) UpdateNote(ctx context.Context, id uuid.UUID, in NotePatch) (*Note, error) {
+func (d *Info) UpdateNote(ctx context.Context, id uuid.UUID, in NotePatch) (*Note, error) {
 	changes := make(map[string]any)
 	for column, value := range map[string]*string{
 		"full_content": in.FullContent, "short_description": in.ShortDescription,
@@ -335,7 +301,7 @@ func (d *Database) UpdateNote(ctx context.Context, id uuid.UUID, in NotePatch) (
 }
 
 // DeleteNote removes only this note; incident edges cascade, connected notes survive.
-func (d *Database) DeleteNote(ctx context.Context, id uuid.UUID) error {
+func (d *Info) DeleteNote(ctx context.Context, id uuid.UUID) error {
 	return requireRow(d.db.WithContext(ctx).Where("uuid = ?", id).Delete(&Note{}))
 }
 
